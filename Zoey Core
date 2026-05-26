@@ -1,0 +1,728 @@
+import pygame
+import speech_recognition as sr
+import webbrowser
+import threading
+import sounddevice as sd
+import numpy as np
+import time
+import pyttsx3
+import subprocess
+import cv2
+import math
+import os
+import sys
+
+# =========================================
+# DIMENSÕES
+# =========================================
+
+WIDTH  = 1100
+HEIGHT = 680
+
+# =========================================
+# ESTADO GLOBAL (protegido por lock)
+# =========================================
+
+_state_lock  = threading.Lock()
+
+estado       = "idle"       # "idle" | "ouvindo" | "processando"
+status       = "Zoey inicializada"
+zoey_ativa   = False
+rodando      = True
+
+modo_palma   = True
+modo_camera  = True
+
+input_texto  = ""
+historico    = []
+MAX_LOG      = 14
+
+ultimo_som   = 0.0
+DEBOUNCE     = 0.6
+
+gesto_atual  = "Nenhum"
+
+# helpers thread-safe para as vars mais usadas pelo callback de áudio
+def set_estado(v):
+    global estado
+    with _state_lock:
+        estado = v
+
+def get_estado():
+    with _state_lock:
+        return estado
+
+def set_status(v):
+    global status
+    with _state_lock:
+        status = v
+
+def get_status():
+    with _state_lock:
+        return status
+
+# =========================================
+# PYGAME
+# =========================================
+
+pygame.init()
+
+tela  = pygame.display.set_mode((WIDTH, HEIGHT))
+pygame.display.set_caption("ZOEY CORE v2.0")
+clock = pygame.time.Clock()
+
+fonte         = pygame.font.SysFont("Consolas", 20)
+fonte_pequena = pygame.font.SysFont("Consolas", 15)
+fonte_grande  = pygame.font.SysFont("Consolas", 30, bold=True)
+fonte_titulo  = pygame.font.SysFont("Consolas", 13)
+
+# =========================================
+# VOZ — thread-safe (motor por chamada)
+# =========================================
+
+_falar_lock = threading.Lock()
+
+def falar(texto):
+    def _run():
+        with _falar_lock:
+            try:
+                eng = pyttsx3.init(driverName='sapi5')
+                eng.setProperty("rate", 170)
+                eng.say(texto)
+                eng.runAndWait()
+                eng.stop()
+            except Exception as e:
+                log(f"[TTS erro] {e}")
+    threading.Thread(target=_run, daemon=True).start()
+
+# =========================================
+# LOG
+# =========================================
+
+def log(msg):
+    global historico
+    ts = time.strftime("%H:%M:%S")
+    entrada = f"[{ts}] {msg}"
+    historico.append(entrada)
+    if len(historico) > MAX_LOG:
+        historico = historico[-MAX_LOG:]
+    print(entrada)
+
+# =========================================
+# RECONHECIMENTO DE VOZ
+# =========================================
+
+r        = sr.Recognizer()
+_ouvindo = False
+_ouv_lock = threading.Lock()
+
+def ouvir():
+    global _ouvindo
+
+    with _ouv_lock:
+        if _ouvindo:
+            return
+        _ouvindo = True
+
+    set_estado("ouvindo")
+    set_status("Escutando...")
+    log("Microfone ativado")
+
+    try:
+        with sr.Microphone() as source:
+            r.adjust_for_ambient_noise(source, duration=0.4)
+            audio = r.listen(source, timeout=6, phrase_time_limit=8)
+
+        set_estado("processando")
+        set_status("Processando voz...")
+        log("Processando áudio...")
+
+        texto = r.recognize_google(audio, language="pt-BR").lower()
+        log(f"Você disse: {texto}")
+        interpretar(texto)
+
+    except sr.WaitTimeoutError:
+        set_status("Tempo esgotado")
+        log("Nenhuma fala detectada")
+    except sr.UnknownValueError:
+        set_status("Não entendi")
+        log("Áudio ininteligível")
+    except sr.RequestError as e:
+        set_status("Sem internet/STT")
+        log(f"Erro STT: {e}")
+    except Exception as e:
+        set_status("Erro no microfone")
+        log(f"Erro voz: {e}")
+    finally:
+        set_estado("idle")
+        with _ouv_lock:
+            _ouvindo = False
+
+# =========================================
+# COMANDOS
+# =========================================
+
+def interpretar(texto):
+    global zoey_ativa, rodando
+
+    texto = texto.strip()
+
+    # --- ativação ---
+    if any(p in texto for p in ("acorda", "acorde", "zoey acorda", "oi zoey", "hey zoey")):
+        zoey_ativa = True
+        set_status("Sistema ativado")
+        log("Zoey ativada")
+        falar("Estou online. Como posso ajudar?")
+        return
+
+    if not zoey_ativa:
+        log("Zoey em standby — diga 'acorda' para ativar")
+        return
+    # --- web ---
+    if "youtube" in texto:
+        webbrowser.open("https://youtube.com")
+        falar("Abrindo YouTube")
+        set_status("YouTube aberto"); log("YouTube aberto")
+        return
+
+    if "google" in texto:
+        webbrowser.open("https://google.com")
+        falar("Abrindo Google")
+        set_status("Google aberto"); log("Google aberto")
+        return
+
+    if "github" in texto:
+        webbrowser.open("https://github.com")
+        falar("Abrindo GitHub")
+        set_status("GitHub aberto"); log("GitHub aberto")
+        return
+
+    if "wikipedia" in texto or "wikipédia" in texto:
+        webbrowser.open("https://pt.wikipedia.org")
+        falar("Abrindo Wikipedia")
+        set_status("Wikipedia aberto"); log("Wikipedia aberto")
+        return
+
+    # --- pesquisa ---
+    for prefixo in ("pesquisar ", "pesquisa ", "buscar ", "busca ", "procurar "):
+        if texto.startswith(prefixo):
+            termo = texto[len(prefixo):].strip()
+            if termo:
+                url = "https://google.com/search?q=" + termo.replace(" ", "+")
+                webbrowser.open(url)
+                falar(f"Pesquisando {termo}")
+                set_status(f"Pesquisando: {termo}")
+                log(f"Pesquisa: {termo}")
+            return
+
+    # --- apps ---
+    if "vscode" in texto or "vs code" in texto:
+        abrir_app("vscode"); return
+    if "bloco de notas" in texto or "notepad" in texto:
+        abrir_app("notepad"); return
+    if "calculadora" in texto:
+        abrir_app("calculadora"); return
+    if "explorador" in texto or "gerenciador de arquivos" in texto:
+        abrir_app("explorer"); return
+
+    # --- controle ---
+    if any(p in texto for p in ("dorme", "vai dormir", "desativar", "modo standby")):
+        zoey_ativa = False
+        set_status("Standby")
+        log("Zoey em standby")
+        falar("Indo para standby")
+        return
+
+    if any(p in texto for p in ("desligar", "encerrar zoey", "fechar zoey", "sair")):
+        falar("Encerrando Zoey. Até logo!")
+        log("Encerrando sistema...")
+        def _sair():
+            time.sleep(1.3)
+            global rodando
+            rodando = False
+        threading.Thread(target=_sair, daemon=True).start()
+        return
+
+    if "hora" in texto:
+        h = time.strftime("%H horas e %M minutos")
+        falar(f"São {h}")
+        set_status(f"Hora: {time.strftime('%H:%M')}")
+        log(f"Hora: {time.strftime('%H:%M')}")
+        return
+
+    if "data" in texto or "dia" in texto:
+        import locale
+        try:
+            locale.setlocale(locale.LC_TIME, "pt_BR.UTF-8")
+        except Exception:
+            pass
+        d = time.strftime("%d de %B de %Y")
+        falar(f"Hoje é {d}")
+        set_status(f"Data: {d}")
+        log(f"Data: {d}")
+        return
+
+    # --- fallback ---
+    falar("Comando não reconhecido")
+    set_status("Comando desconhecido")
+    log(f"Não reconhecido: '{texto}'")
+
+# =========================================
+# ABRIR APLICATIVOS (multiplataforma)
+# =========================================
+
+def abrir_app(nome):
+    caminhos = {
+        "vscode": [
+            r"C:\Program Files\Microsoft VS Code\Code.exe",
+            os.path.expandvars(r"%LOCALAPPDATA%\Programs\Microsoft VS Code\Code.exe"),
+            "code",
+        ],
+        "notepad": [
+            "notepad.exe",
+            "gedit",
+            "kate",
+            "xed",
+        ],
+        "calculadora": [
+            "calc.exe",
+            "gnome-calculator",
+            "kcalc",
+            "galculator",
+        ],
+        "explorer": [
+            "explorer.exe",
+            "nautilus",
+            "dolphin",
+            "thunar",
+        ],
+    }
+
+    for cmd in caminhos.get(nome, []):
+        try:
+            if os.path.isfile(cmd):
+                subprocess.Popen([cmd])
+            else:
+                subprocess.Popen(
+                    cmd if isinstance(cmd, list) else cmd,
+                    shell=(sys.platform == "win32"),
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+            set_status(f"{nome} aberto")
+            log(f"Abriu: {nome}")
+            falar(f"Abrindo {nome}")
+            return
+        except Exception:
+            continue
+
+    set_status(f"{nome} não encontrado")
+    log(f"Não foi possível abrir: {nome}")
+    falar(f"Não encontrei o {nome}")
+
+# =========================================
+# DETECÇÃO DE PALMA (callback de áudio)
+# =========================================
+
+def detectar_palma(indata, frames, time_info, status_flags):
+    global ultimo_som, zoey_ativa
+
+    if not modo_palma:
+        return
+
+    try:
+        audio    = indata[:, 0]
+        energia  = float(np.sum(audio ** 2))
+        pico     = float(np.max(np.abs(audio)))
+        derivada = float(np.mean(np.abs(np.diff(audio))))
+    except Exception:
+        return
+
+    if not (energia > 0.05 and pico > 0.08 and derivada > 0.004):
+        return
+
+    agora = time.time()
+    if agora - ultimo_som < DEBOUNCE:
+        return
+    ultimo_som = agora
+
+    log("👏 Palma detectada")
+    zoey_ativa = True
+    set_estado("ouvindo")
+    set_status("Palma detectada")
+    falar("Ativada")
+    threading.Thread(target=ouvir, daemon=True).start()
+
+# =========================================
+# CÂMERA (OpenCV puro, sem MediaPipe)
+# =========================================
+
+camera    = None
+_cam_lock = threading.Lock()
+
+def iniciar_camera():
+    global camera
+    try:
+        cam = cv2.VideoCapture(0, cv2.CAP_DSHOW if sys.platform == "win32" else cv2.CAP_ANY)
+        if cam.isOpened():
+            camera = cam
+            log("Câmera iniciada")
+        else:
+            cam.release()
+            log("Câmera não disponível")
+    except Exception as e:
+        log(f"Erro câmera: {e}")
+
+def detectar_gesto_hsv(frame):
+    """Detecção de mão via máscara de pele HSV — sem MediaPipe."""
+    global gesto_atual
+    try:
+        hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
+        lower = np.array([0,  20,  70], dtype=np.uint8)
+        upper = np.array([20, 255, 255], dtype=np.uint8)
+        mask  = cv2.inRange(hsv, lower, upper)
+
+        # suavizar máscara
+        kernel = np.ones((5, 5), np.uint8)
+        mask   = cv2.dilate(mask, kernel, iterations=2)
+        mask   = cv2.erode(mask,  kernel, iterations=1)
+
+        contornos, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+
+        if contornos:
+            maior = max(contornos, key=cv2.contourArea)
+            area  = cv2.contourArea(maior)
+            if area > 4000:
+                x, y, w, h = cv2.boundingRect(maior)
+                cv2.rectangle(frame, (x, y), (x+w, y+h), (0, 255, 120), 2)
+                # convex hull para contar dedos (aproximação)
+                hull   = cv2.convexHull(maior)
+                perimetro = cv2.arcLength(maior, True)
+                if perimetro > 0:
+                    circularity = 4 * math.pi * area / (perimetro ** 2)
+                    if circularity < 0.6:
+                        gesto_atual = "Mão Aberta"
+                    else:
+                        gesto_atual = "Mão Fechada"
+                else:
+                    gesto_atual = "Mão detectada"
+            else:
+                gesto_atual = "Sem mão"
+        else:
+            gesto_atual = "Sem detecção"
+    except Exception:
+        gesto_atual = "Erro câmera"
+
+def processar_camera():
+    global camera
+
+    if not modo_camera or camera is None:
+        return None
+
+    with _cam_lock:
+        sucesso, frame = camera.read()
+
+    if not sucesso or frame is None:
+        return None
+
+    frame = cv2.flip(frame, 1)
+    detectar_gesto_hsv(frame)
+
+    # BGR → RGB → surface pygame sem distorção
+    frame_rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+    # rot90 gira eixos; flipud corrige a inversão resultante
+    frame_rot = np.flipud(np.rot90(frame_rgb))
+    surface   = pygame.surfarray.make_surface(frame_rot)
+    return surface
+
+# =========================================
+# INPUT DE TEXTO
+# =========================================
+
+def enviar_input():
+    global input_texto
+    texto = input_texto.strip()
+    if not texto:
+        return
+    log(f"Input: {texto}")
+    interpretar(texto.lower())
+    input_texto = ""
+
+# =========================================
+# CORES
+# =========================================
+
+COR_BG      = (2,   5,  10)
+COR_GRID    = (10, 20,  40)
+COR_IDLE    = (0, 140, 255)
+COR_OUVINDO = (0, 255, 255)
+COR_PROC    = (255, 200,   0)
+COR_LOG     = (70, 175,  95)
+COR_VERDE   = (100, 255, 150)
+COR_BRANCO  = (220, 230, 255)
+
+# =========================================
+# PARTÍCULAS
+# =========================================
+
+_particulas = []   # cada item: [x, y, vx, vy, vida, vida_max, cor]
+
+def _gerar_particula(cx, cy, cor):
+    ang  = np.random.uniform(0, 2 * math.pi)
+    vel  = np.random.uniform(0.6, 2.8)
+    vida = np.random.randint(25, 70)
+    _particulas.append([
+        float(cx), float(cy),
+        math.cos(ang) * vel,
+        math.sin(ang) * vel,
+        vida, vida, cor
+    ])
+
+def _atualizar_particulas(cx, cy, cor, est):
+    global _particulas
+    if est in ("ouvindo", "processando"):
+        for _ in range(3):
+            _gerar_particula(cx, cy, cor)
+    # list-comprehension evita remove() instável
+    _particulas = [
+        [p[0]+p[2], p[1]+p[3], p[2], p[3], p[4]-1, p[5], p[6]]
+        for p in _particulas if p[4] > 1
+    ]
+
+def _desenhar_particulas():
+    for p in _particulas:
+        alpha = int(255 * p[4] / max(p[5], 1))
+        s = pygame.Surface((4, 4), pygame.SRCALPHA)
+        pygame.draw.circle(s, (*p[6], alpha), (2, 2), 2)
+        tela.blit(s, (int(p[0]) - 2, int(p[1]) - 2))
+
+# =========================================
+# HUD
+# =========================================
+
+def desenhar_hud(frame_camera):
+    tela.fill(COR_BG)
+    tempo = time.time()
+
+    est = get_estado()
+    sts = get_status()
+
+    cor = (COR_OUVINDO if est == "ouvindo"
+           else COR_PROC if est == "processando"
+           else COR_IDLE)
+
+    # ----- GRID -----
+    for x in range(0, WIDTH, 40):
+        pygame.draw.line(tela, COR_GRID, (x, 0), (x, HEIGHT))
+    for y in range(0, HEIGHT, 40):
+        pygame.draw.line(tela, COR_GRID, (0, y), (WIDTH, y))
+
+    # ----- CÂMERA (canto sup esq) -----
+    cam_x, cam_y, cam_w, cam_h = 20, 20, 310, 230
+    if frame_camera is not None:
+        fc = pygame.transform.scale(frame_camera, (cam_w, cam_h))
+        tela.blit(fc, (cam_x, cam_y))
+        pygame.draw.rect(tela, cor, (cam_x, cam_y, cam_w, cam_h), 2)
+        lbl = fonte_titulo.render("[ CAM ]", True, cor)
+        tela.blit(lbl, (cam_x + 4, cam_y + 4))
+    else:
+        pygame.draw.rect(tela, (5, 15, 30), (cam_x, cam_y, cam_w, cam_h))
+        pygame.draw.rect(tela, (30, 50, 80), (cam_x, cam_y, cam_w, cam_h), 1)
+        nc = fonte_pequena.render("CÂMERA INDISPONÍVEL", True, (55, 80, 120))
+        tela.blit(nc, (cam_x + cam_w//2 - nc.get_width()//2,
+                       cam_y + cam_h//2 - nc.get_height()//2))
+
+    # ----- NÚCLEO CENTRAL -----
+    centro = (580, 250)
+    pulso  = math.sin(tempo * 4) * 10
+    raio   = int(78 + pulso)
+
+    # anéis (alpha decrescente)
+    for i in range(6):
+        a = max(0, 170 - i * 28)
+        s = pygame.Surface((WIDTH, HEIGHT), pygame.SRCALPHA)
+        pygame.draw.circle(s, (*cor, a), centro, raio + i * 18, 1)
+        tela.blit(s, (0, 0))
+
+    pygame.draw.circle(tela, cor, centro, raio, 3)
+
+    # scanner
+    ang_scan = math.radians((tempo * 90) % 360)
+    ex = centro[0] + int(raio * math.cos(ang_scan))
+    ey = centro[1] + int(raio * math.sin(ang_scan))
+    pygame.draw.line(tela, cor, centro, (ex, ey), 2)
+
+    # cruz
+    pygame.draw.line(tela, cor,
+                     (centro[0]-14, centro[1]), (centro[0]+14, centro[1]), 1)
+    pygame.draw.line(tela, cor,
+                     (centro[0], centro[1]-14), (centro[0], centro[1]+14), 1)
+
+    _atualizar_particulas(centro[0], centro[1], cor, est)
+    _desenhar_particulas()
+
+    txt_z = fonte_grande.render("ZOEY", True, cor)
+    tela.blit(txt_z, (centro[0] - txt_z.get_width()//2, centro[1] - 14))
+
+    est_map = {"idle": "STANDBY", "ouvindo": "ESCUTANDO", "processando": "PROCESSANDO"}
+    txt_est = fonte_pequena.render(est_map.get(est, est.upper()), True, cor)
+    tela.blit(txt_est, (centro[0] - txt_est.get_width()//2, centro[1] + raio + 14))
+
+    # ----- ONDAS DE ÁUDIO -----
+    onda_cx = 580
+    onda_y  = 390
+    n_barras = 38
+    for i in range(n_barras):
+        fase = tempo * 3 + i * 0.45
+        alt  = int(abs(math.sin(fase)) * (22 if est == "ouvindo" else
+                                           12 if est == "processando" else 4))
+        xb   = onda_cx - (n_barras * 9)//2 + i * 9
+        c_onda = cor if est != "idle" else (0, 45, 95)
+        pygame.draw.line(tela, c_onda, (xb, onda_y - alt), (xb, onda_y + alt), 2)
+
+    # ----- PAINEL CONTROLES (sup dir) -----
+    px, py = 770, 18
+    pygame.draw.rect(tela, (5, 14, 34), (px-10, py-10, 320, 130), border_radius=8)
+    pygame.draw.rect(tela, cor,          (px-10, py-10, 320, 130), 1, border_radius=8)
+
+    tela.blit(fonte_titulo.render("─── CONTROLES ───", True, cor), (px, py))
+    atalhos = [
+        ("[V]",     "Ativar microfone"),
+        ("[P]",     f"Palma:  {'ON ' if modo_palma  else 'OFF'}"),
+        ("[C]",     f"Câmera: {'ON ' if modo_camera else 'OFF'}"),
+        ("[ENTER]", "Enviar texto"),
+        ("[ESC]",   "Sair"),
+    ]
+    for i, (k, v) in enumerate(atalhos):
+        tela.blit(fonte_titulo.render(f"{k:<10}{v}", True, COR_VERDE),
+                  (px, py + 18 + i * 17))
+
+    # ----- LOG (dir, abaixo dos controles) -----
+    lx, ly = 770, 165
+    lh = MAX_LOG * 16 + 22
+    pygame.draw.rect(tela, (4, 13, 28),  (lx-10, ly-10, 320, lh), border_radius=6)
+    pygame.draw.rect(tela, (18, 48, 88), (lx-10, ly-10, 320, lh), 1, border_radius=6)
+    tela.blit(fonte_titulo.render("─── LOG ───", True, (55, 115, 195)), (lx, ly - 6))
+    for i, linha in enumerate(historico[-MAX_LOG:]):
+        tela.blit(fonte_titulo.render(linha[:46], True, COR_LOG), (lx, ly + 12 + i * 16))
+
+    # ----- STATUS BAR -----
+    pygame.draw.rect(tela, (5, 15, 35), (20, 455, 720, 55), border_radius=8)
+    pygame.draw.rect(tela, cor,          (20, 455, 720, 55), 1, border_radius=8)
+
+    tela.blit(fonte.render(f"STATUS  {sts}", True, cor), (36, 463))
+    tela.blit(fonte_pequena.render(f"GESTO   {gesto_atual}", True, COR_VERDE), (36, 488))
+
+    badge = "● ATIVO" if zoey_ativa else "○ STANDBY"
+    badge_cor = (0, 255, 120) if zoey_ativa else (100, 100, 100)
+    tela.blit(fonte_pequena.render(badge, True, badge_cor), (640, 463))
+
+    # ----- INPUT BOX -----
+    box_y = 520
+    pygame.draw.rect(tela, (5, 15, 35), (20, box_y, 1060, 46), border_radius=10)
+    pygame.draw.rect(tela, cor,          (20, box_y, 1060, 46), 2, border_radius=10)
+    tela.blit(fonte_titulo.render("INPUT ›", True, cor), (33, box_y + 5))
+    cursor = "|" if int(tempo * 2) % 2 == 0 else " "
+    tela.blit(fonte.render(input_texto + cursor, True, COR_BRANCO), (95, box_y + 12))
+
+    # ----- RODAPÉ -----
+    rodape = fonte_titulo.render(
+        "ZOEY CORE v2.0  ·  IFMS Ponta Porã  ·  TCC 2026", True, (40, 65, 110))
+    tela.blit(rodape, (WIDTH//2 - rodape.get_width()//2, HEIGHT - 18))
+
+    hora_txt = fonte_titulo.render(time.strftime("%H:%M:%S"), True, (55, 95, 155))
+    tela.blit(hora_txt, (WIDTH - 75, HEIGHT - 18))
+
+# =========================================
+# STREAM DE ÁUDIO
+# =========================================
+
+_stream = None
+
+def iniciar_stream():
+    global _stream
+    try:
+        _stream = sd.InputStream(
+            channels=1,
+            samplerate=44100,
+            blocksize=1024,
+            dtype="float32",
+            callback=detectar_palma,
+        )
+        _stream.start()
+        log("Stream de áudio iniciado")
+    except Exception as e:
+        log(f"Stream de áudio indisponível: {e}")
+
+# =========================================
+# MAIN
+# =========================================
+
+def main():
+    global rodando, modo_palma, modo_camera, input_texto
+
+    iniciar_camera()
+    iniciar_stream()
+    log("Zoey v2.0 inicializada")
+    log("Diga 'acorda' ou clique [V]")
+
+    while rodando:
+        frame_camera = processar_camera()
+
+        for event in pygame.event.get():
+
+            if event.type == pygame.QUIT:
+                rodando = False
+
+            elif event.type == pygame.KEYDOWN:
+
+                if event.key == pygame.K_ESCAPE:
+                    rodando = False
+
+                elif event.key == pygame.K_v:
+                    threading.Thread(target=ouvir, daemon=True).start()
+
+                elif event.key == pygame.K_p:
+                    modo_palma = not modo_palma
+                    msg = f"Palma: {'ON' if modo_palma else 'OFF'}"
+                    set_status(msg); log(msg)
+
+                elif event.key == pygame.K_c:
+                    modo_camera = not modo_camera
+                    msg = f"Câmera: {'ON' if modo_camera else 'OFF'}"
+                    set_status(msg); log(msg)
+                    if modo_camera and camera is None:
+                        iniciar_camera()
+
+                elif event.key == pygame.K_RETURN:
+                    enviar_input()
+
+                elif event.key == pygame.K_BACKSPACE:
+                    input_texto = input_texto[:-1]
+
+                else:
+                    if len(input_texto) < 90 and event.unicode.isprintable():
+                        input_texto += event.unicode
+
+        desenhar_hud(frame_camera)
+        pygame.display.flip()
+        clock.tick(60)
+
+    # ---- CLEANUP ----
+    if _stream is not None:
+        try:
+            _stream.stop()
+            _stream.close()
+        except Exception:
+            pass
+    if camera is not None:
+        try:
+            camera.release()
+        except Exception:
+            pass
+    pygame.quit()
+    sys.exit(0)
+
+
+if __name__ == "__main__":
+    main()
