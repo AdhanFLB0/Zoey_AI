@@ -1,0 +1,20 @@
+# --- Build e Testes ---
+pytest==8.2.2
+setuptools==69.5.1
+wheel==0.43.0
+
+# --- Visão Computacional e Imagem ---
+mediapipe==0.10.14
+opencv-python==4.9.0.80
+Pillow==10.3.0
+pytesseract==0.3.10
+
+# --- Áudio, Voz e Reconhecimento ---
+SpeechRecognition==3.10.4
+edge-tts==6.1.12
+sounddevice==0.4.7
+
+# --- Interface, Automação e Matemática ---
+pygame==2.5.2
+PyAutoGUI==0.9.54
+numpy==1.26.4
