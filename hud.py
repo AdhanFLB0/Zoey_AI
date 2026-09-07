@@ -643,10 +643,7 @@ def desenhar_hud(
 
         ("[V]", "Ativar microfone"),
 
-        (
-            "[P]",
-            f"Palma: {'ON' if globals_dict['modo_palma'] else 'OFF'}"
-        ),
+        
 
         (
             "[C]",
